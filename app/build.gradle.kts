@@ -57,4 +57,5 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("org.apache.poi:poi-ooxml:5.2.5")
     implementation("org.apache.xmlbeans:xmlbeans:5.2.0")
+implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 }
