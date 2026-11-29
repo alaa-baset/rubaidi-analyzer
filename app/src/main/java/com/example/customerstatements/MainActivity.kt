@@ -238,14 +238,13 @@ class MainActivity : AppCompatActivity() {
     private fun handlePickedPdf(uri: Uri) {
         try {
             contentResolver.openInputStream(uri)?.use { inputStream ->
-                allCustomers = engine.parseDetailedCustomersFromPdf(inputStream)
+                allCustomers = engine.parseDetailedCustomersFromPdf(this, inputStream)
             }
 
             tvCustomersCount.text = "2. العملاء المستخرجون من الملف (${allCustomers.size} عميل)"
             rebuildSelectionCheckBoxes()
             populateCustomerSpinner()
 
-            // جدولة أول عملاء افتراضياً أو إبقاء الجدول جاهزاً للاختيار
             scheduledCustomers = allCustomers.take(5)
             rebuildScheduledTable()
 
