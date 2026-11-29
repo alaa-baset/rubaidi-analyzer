@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -15,18 +16,23 @@ import android.widget.CheckBox
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.FileProvider
 import java.io.File
 import java.text.DecimalFormat
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private val engine = StatementEngine()
+    private val importExecutor = Executors.newSingleThreadExecutor()
+    private lateinit var store: CustomerStore
     private var allCustomers: List<CustomerDetailedRecord> = emptyList()
     private val checkBoxes: MutableList<CheckBox> = mutableListOf()
     private var scheduledCustomers: List<CustomerDetailedRecord> = emptyList()
@@ -86,6 +92,16 @@ class MainActivity : AppCompatActivity() {
         })
         headerCard.addView(createActionButton("1. اختيار ملف كشف الحساب التفصيلي (PDF)", navyColor).apply {
             setOnClickListener { pickPdfLauncher.launch("application/pdf") }
+        })
+        headerCard.addView(createSmallButton("عرض سجل الاستيرادات", tealColor).apply {
+            setOnClickListener {
+                val history = if (::store.isInitialized) store.getImportHistory() else emptyList()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("سجل استيراد كشوف العملاء")
+                    .setMessage(if (history.isEmpty()) "لا توجد عمليات استيراد محفوظة بعد." else history.joinToString("\n\n"))
+                    .setPositiveButton("إغلاق", null)
+                    .show()
+            }
         })
         root.addView(headerCard)
         addSpace(root, 16)
@@ -233,25 +249,97 @@ class MainActivity : AppCompatActivity() {
 
         scrollView.addView(root)
         setContentView(scrollView)
+        store = CustomerStore(this)
+        allCustomers = store.getCustomers()
+        scheduledCustomers = allCustomers.filter { it.customerCode in store.getScheduledCodes() }
+        if (allCustomers.isNotEmpty()) {
+            tvCustomersCount.text = "2. العملاء المحفوظون (${allCustomers.size} عميل)"
+            rebuildSelectionCheckBoxes()
+            populateCustomerSpinner()
+            rebuildScheduledTable()
+            tvStatus.text = "الحالة: تم استعادة بيانات العملاء والجدول المحفوظة على الجهاز."
+        }
     }
 
     private fun handlePickedPdf(uri: Uri) {
-        try {
-            contentResolver.openInputStream(uri)?.use { inputStream ->
-                allCustomers = engine.parseDetailedCustomersFromPdf(this, inputStream)
-            }
-
-            tvCustomersCount.text = "2. العملاء المستخرجون من الملف (${allCustomers.size} عميل)"
-            rebuildSelectionCheckBoxes()
-            populateCustomerSpinner()
-
-            scheduledCustomers = allCustomers.take(5)
-            rebuildScheduledTable()
-
-            tvStatus.text = "الحالة: تم استخراج ${allCustomers.size} عميل من الملف التفصيلي. حدد العملاء المطلوب جدولتها."
-        } catch (e: Exception) {
-            tvStatus.text = "الحالة: تعذر قراءة الملف التفصيلي (${e.message})"
+        val sourceName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: "كشف PDF"
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
         }
+        val progressText = TextView(this).apply {
+            text = "جارٍ تجهيز ملف PDF..."
+            setPadding(0, 0, 0, 12)
+        }
+        val progressLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 24, 36, 12)
+            addView(progressText)
+            addView(progressBar)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("استيراد كشف العملاء")
+            .setView(progressLayout)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+        tvStatus.text = "الحالة: جارٍ قراءة ملف PDF صفحة بصفحة..."
+
+        importExecutor.execute {
+            try {
+                val parsed = contentResolver.openInputStream(uri)?.use { inputStream ->
+                    engine.parseDetailedCustomersFromPdf(this, inputStream) { page, total ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                progressBar.progress = ((page * 100f) / total).toInt()
+                                progressText.text = "تمت معالجة الصفحة $page من $total"
+                            }
+                        }
+                    }
+                } ?: emptyList()
+
+                if (parsed.isEmpty() || parsed.none { it.customerCode.isNotBlank() }) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            dialog.dismiss()
+                            tvStatus.text = "الحالة: لم يتم العثور على أرقام حسابات واضحة. لم تُغيّر قاعدة البيانات."
+                            Toast.makeText(this, "لم يتم استيراد أي بيانات؛ تحقق من ملف PDF.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    return@execute
+                }
+
+                // Database merge also runs off the UI thread for large customer files.
+                val result = store.mergeImport(parsed, sourceName)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    dialog.dismiss()
+                    allCustomers = result.customers
+                    tvCustomersCount.text = "2. العملاء المحفوظون (${allCustomers.size} عميل)"
+                    rebuildSelectionCheckBoxes()
+                    populateCustomerSpinner()
+                    scheduledCustomers = allCustomers.filter { it.customerCode in store.getScheduledCodes() }
+                    rebuildScheduledTable()
+                    tvStatus.text = "الحالة: اكتمل استيراد ${parsed.size} حساباً. جديد: ${result.added}، محدث: ${result.changed}، دون تغيير: ${result.unchanged}. لم تُحذف الحسابات الغائبة."
+                    Toast.makeText(this, "اكتمل الاستيراد بنجاح", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        dialog.dismiss()
+                        tvStatus.text = "الحالة: تعذر قراءة الملف (${e.message ?: "خطأ غير معروف"})"
+                        Toast.makeText(this, "فشل الاستيراد؛ لم تُحذف البيانات السابقة.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        importExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun rebuildSelectionCheckBoxes() {
@@ -274,7 +362,7 @@ class MainActivity : AppCompatActivity() {
                 text = "${idx + 1}. ${customer.displayTitle}  (الرصيد: ${fmt.format(customer.closingBalance)}$)"
                 setTextColor(Color.parseColor("#0F172A"))
                 textSize = 13f
-                isChecked = idx < 5
+                isChecked = ::store.isInitialized && customer.customerCode in store.getScheduledCodes()
                 setPadding(8, 10, 8, 10)
             }
             checkBoxes.add(cb)
@@ -294,8 +382,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         scheduledCustomers = selected
+        store.setScheduled(scheduledCustomers.map { it.customerCode })
         rebuildScheduledTable()
-        tvStatus.text = "الحالة: تم جدولة ${scheduledCustomers.size} عميل في الجدول."
+        tvStatus.text = "الحالة: تم حفظ جدولة ${scheduledCustomers.size} عميل على الجهاز."
     }
 
     private fun rebuildScheduledTable() {
@@ -384,6 +473,14 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2)
             }
 
+            rowView.addView(createSmallButton("إزالة", Color.parseColor("#B91C1C")).apply {
+                setOnClickListener {
+                    scheduledCustomers = scheduledCustomers.filterNot { it.customerCode == item.customerCode }
+                    store.setScheduled(scheduledCustomers.map { it.customerCode })
+                    rebuildScheduledTable()
+                    tvStatus.text = "الحالة: أزيل العميل من الجدول فقط، وبياناته ما زالت محفوظة."
+                }
+            }, LinearLayout.LayoutParams(150, LinearLayout.LayoutParams.WRAP_CONTENT))
             tableContainer.addView(rowView)
             tableContainer.addView(divider)
         }

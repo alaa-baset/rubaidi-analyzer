@@ -14,6 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.text.DecimalFormat
+import java.text.Normalizer
 import kotlin.math.abs
 
 data class StatementEntry(
@@ -56,78 +57,78 @@ class StatementEngine {
 
     fun parseDetailedCustomersFromPdf(
         context: Context,
-        inputStream: InputStream
+        inputStream: InputStream,
+        onProgress: ((Int, Int) -> Unit)? = null
     ): List<CustomerDetailedRecord> {
         PDFBoxResourceLoader.init(context.applicationContext)
 
-        val extractedText = inputStream.use { stream ->
+        // Extract one page at a time. There is deliberately no fixed page limit:
+        // the total is read from the PDF itself (91, 300, or more pages).
+        val pagesByCustomer = linkedMapOf<String, MutableList<String>>()
+        val namesByCustomer = linkedMapOf<String, String>()
+        var currentCustomerCode: String? = null
+        val accountNumberRegex = Regex("\\d{3,8}")
+        val accountLabelTokens = listOf("رقم الحساب", "رقم العميل")
+
+        inputStream.use { stream ->
             PDDocument.load(stream).use { doc ->
-                val stripper = PDFTextStripper().apply {
-                    sortByPosition = true
-                    startPage = 1
-                    endPage = doc.numberOfPages
+                val totalPages = doc.numberOfPages
+                val stripper = PDFTextStripper().apply { sortByPosition = true }
+                for (pageNumber in 1..totalPages) {
+                    stripper.startPage = pageNumber
+                    stripper.endPage = pageNumber
+                    val pageText = normalizeArabicDigits(stripper.getText(doc))
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    // PDF text extraction can reorder the account code and its label depending
+                    // on RTL layout. Inspect the whole header line instead of assuming a fixed order.
+                    val header = pageText.lineSequence().mapNotNull { line ->
+                        val normalizedLine = normalizeArabicDescription(line)
+                        if (accountLabelTokens.none { normalizedLine.contains(normalizeArabicDescription(it)) }) {
+                            return@mapNotNull null
+                        }
+                        val numbers = accountNumberRegex.findAll(line).map { it.value }.toList()
+                        if (numbers.isEmpty()) return@mapNotNull null
+                        val code = numbers.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: numbers.first()
+                        val rawName = line.substringAfterLast(code, "")
+                            .replace(Regex("""رقم\s*العميل.*$"""), "")
+                            .replace(Regex("""رقم\s*الحساب.*$"""), "")
+                        code to cleanCustomerName(rawName)
+                    }.firstOrNull()
+
+                    if (header == null) {
+                        // Some statement layouts omit the account heading on a continuation page.
+                        currentCustomerCode?.let { code ->
+                            pagesByCustomer.getOrPut(code) { mutableListOf() }.add(pageText)
+                        }
+                    } else {
+                        val (code, rawName) = header
+                        val name = rawName.ifBlank { namesByCustomer[code] ?: "عميل $code" }
+                        if (name.isNotBlank() && !isTableNoise(name)) {
+                            val oldName = namesByCustomer[code]
+                            if (oldName.isNullOrBlank() || name.length > oldName.length) {
+                                namesByCustomer[code] = name
+                            }
+                        }
+                        val headerLineEnd = pageText.lineSequence().takeWhile { line ->
+                            val normalizedLine = normalizeArabicDescription(line)
+                            accountLabelTokens.none { normalizedLine.contains(normalizeArabicDescription(it)) }
+                        }.sumOf { it.length + 1 }
+                        val section = pageText.substring(headerLineEnd.coerceAtMost(pageText.length))
+                        pagesByCustomer.getOrPut(code) { mutableListOf() }.add(section)
+                        currentCustomerCode = code
+                    }
+                    onProgress?.invoke(pageNumber, totalPages)
                 }
-                stripper.getText(doc)
             }
         }
 
-        val normalizedText = normalizeArabicDigits(extractedText)
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
+        if (pagesByCustomer.isEmpty()) return emptyList()
 
-        val customerHeaderRegex = Regex(
-            """(?:رقم\s*العميل|رقم\s*الحساب)\s*[:\-]?\s*(\d{3,6})\s*([^\n]+)"""
-        )
-
-        data class HeaderMatch(val range: IntRange, val code: String, val name: String)
-
-        val headers = mutableListOf<HeaderMatch>()
-        customerHeaderRegex.findAll(normalizedText).forEach { match ->
-            val code = match.groupValues[1].trim()
-            val rawName = cleanCustomerName(match.groupValues[2])
-            if (rawName.isNotBlank() && !isTableNoise(rawName)) {
-                val prev = headers.lastOrNull()
-                val duplicateNearby = prev != null &&
-                    prev.code == code &&
-                    (match.range.first - prev.range.last) < 800
-                if (!duplicateNearby) {
-                    headers.add(HeaderMatch(match.range, code, rawName))
-                }
-            }
-        }
-
-        if (headers.isEmpty()) {
-            val fallbackEntries = parseLinesToEntries(normalizedText)
-            val summary = summarizeCustomer("تعذر العثور على ترويسة عميل واضحة", fallbackEntries)
-            return listOf(
-                CustomerDetailedRecord(
-                    customerCode = "",
-                    customerName = summary.customerName,
-                    openingBalance = 0.0,
-                    closingBalance = summary.finalBalance,
-                    lastInvoiceAmount = summary.lastInvoiceAmount,
-                    lastInvoiceDate = summary.lastInvoiceDate,
-                    lastPaymentAmount = summary.lastPaymentAmount,
-                    lastPaymentDate = summary.lastPaymentDate,
-                    entries = fallbackEntries
-                )
-            )
-        }
-
-        val grouped = linkedMapOf<String, MutableList<String>>()
-        headers.forEachIndexed { index, header ->
-            val startIdx = header.range.last + 1
-            val endIdx = if (index + 1 < headers.size) headers[index + 1].range.first else normalizedText.length
-            val section = if (startIdx < endIdx) normalizedText.substring(startIdx, endIdx) else ""
-            val key = "${header.code}|${header.name}"
-            grouped.getOrPut(key) { mutableListOf() }.add(section)
-        }
-
-        return grouped.map { (key, sections) ->
-            val parts = key.split("|", limit = 2)
+        return pagesByCustomer.map { (code, sections) ->
             buildCustomerRecord(
-                customerCode = parts[0],
-                customerName = parts.getOrElse(1) { "عميل" },
+                customerCode = code,
+                customerName = namesByCustomer[code] ?: "عميل $code",
                 sectionText = sections.joinToString("\n")
             )
         }
@@ -138,34 +139,35 @@ class StatementEngine {
         customerName: String,
         sectionText: String
     ): CustomerDetailedRecord {
-        val entries = parseLinesToEntries(sectionText)
         val openingBalance = extractOpeningBalance(sectionText)
+        val entries = parseLinesToEntries(sectionText, openingBalance)
         val closingBalance = extractClosingBalance(sectionText)
             ?: entries.lastOrNull()?.balance
             ?: openingBalance
 
+        // A sales return is not a sales invoice. Do not infer invoice type from
+        // a debit amount alone: journal entries and other adjustments can be debit.
         val lastInvoice = entries.lastOrNull { entry ->
-            entry.debit > 0.0 ||
-                entry.docType.contains("فاتورة", ignoreCase = true) ||
-                entry.description.contains("فاتورة", ignoreCase = true)
+            val type = normalizeArabicDescription(entry.docType)
+            val description = normalizeArabicDescription(entry.description)
+            type.contains("فاتوره المبيعات اجل") &&
+                !type.contains("مردود") &&
+                !description.contains("مردود") &&
+                entry.debit > 0.0
         }
 
+        // In this statement format, cash receipts are often posted as a
+        // general journal entry; the description identifies the cash receipt.
         val lastPayment = entries.lastOrNull { entry ->
-            entry.credit > 0.0 ||
-                entry.docType.contains("سند", ignoreCase = true) ||
-                entry.description.contains("سند", ignoreCase = true) ||
-                entry.description.contains("دفعه", ignoreCase = true) ||
-                entry.description.contains("دفعة", ignoreCase = true) ||
-                entry.description.contains("سداد", ignoreCase = true)
+            val description = normalizeArabicDescription(entry.description)
+            (description.contains("بسند تحصيل نقدي") ||
+                description.contains("بسند قبض نقدي") ||
+                normalizeArabicDescription(entry.docType).contains("سند قبض نقدي")) && entry.credit > 0.0
         }
 
-        val lastInvoiceAmount = lastInvoice?.debit?.takeIf { it > 0.0 }
-            ?: lastInvoice?.balance
-            ?: 0.0
-
-        val lastPaymentAmount = lastPayment?.credit?.takeIf { it > 0.0 }
-            ?: lastPayment?.balance
-            ?: 0.0
+        // Never substitute the running balance for a transaction amount.
+        val lastInvoiceAmount = lastInvoice?.debit ?: 0.0
+        val lastPaymentAmount = lastPayment?.credit ?: 0.0
 
         return CustomerDetailedRecord(
             customerCode = customerCode,
@@ -343,8 +345,18 @@ class StatementEngine {
         val totalCredit = entries.sumOf { it.credit }
         val finalBalance = entries.lastOrNull()?.balance ?: (totalDebit - totalCredit)
 
-        val lastPayment = entries.lastOrNull { it.credit > 0.0 }
-        val lastInvoice = entries.lastOrNull { it.debit > 0.0 }
+        val lastPayment = entries.lastOrNull {
+            val description = normalizeArabicDescription(it.description)
+            it.credit > 0.0 && (description.contains("بسند تحصيل نقدي") ||
+                description.contains("بسند قبض نقدي") ||
+                normalizeArabicDescription(it.docType).contains("سند قبض نقدي"))
+        }
+        val lastInvoice = entries.lastOrNull {
+            val type = normalizeArabicDescription(it.docType)
+            val description = normalizeArabicDescription(it.description)
+            it.debit > 0.0 && type.contains("فاتوره المبيعات اجل") &&
+                !type.contains("مردود") && !description.contains("مردود")
+        }
 
         return CustomerSummary(
             customerName = customerName.ifBlank { "عميل" },
@@ -403,72 +415,98 @@ class StatementEngine {
         return outFile
     }
 
-    private fun parseLinesToEntries(text: String): List<StatementEntry> {
+    private fun parseLinesToEntries(text: String, openingBalance: Double): List<StatementEntry> {
         val entries = mutableListOf<StatementEntry>()
-        val dateRegex = Regex("""\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b""")
+        var previousBalance: Double? = openingBalance
+        // In the source report the date is at the far right, while balance and
+        // debit/credit values appear to its left. Do not assume numbers follow the date.
+        val dateRegex = Regex("""(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})""")
         val numberRegex = Regex("""-?\d[\d,]*\.\d{1,2}|-?\d[\d,]*""")
 
-        text.lines().forEach { rawLine ->
+        text.lineSequence().forEach { rawLine ->
             val line = normalizeArabicDigits(rawLine).trim()
             if (line.isEmpty()) return@forEach
 
             val dateMatch = dateRegex.find(line) ?: return@forEach
             val dateStr = normalizeShortDate(dateMatch.groupValues[1])
-
+            val lineBeforeDate = line.substring(0, dateMatch.range.first)
             val lineAfterDate = line.substring(dateMatch.range.last + 1)
-            val numbers = numberRegex.findAll(lineAfterDate)
+            val numbers = numberRegex.findAll(lineBeforeDate)
                 .map { parseAmount(it.value) }
                 .toList()
 
-            if (numbers.isEmpty()) return@forEach
+            // First numeric column from the left is the running balance; the next
+            // is the actual debit or credit amount. Document/reference numbers follow.
+            if (numbers.size < 2) return@forEach
+            val balance = numbers.first()
+            val amount = abs(numbers[1])
 
+            val normalizedLine = normalizeArabicDescription(line)
+            val normalizedAfterDate = normalizeArabicDescription(lineAfterDate)
+            if (normalizedLine.contains("طبع بواسطة") || normalizedLine.contains("تاريخ التقرير") ||
+                normalizedLine.contains("الى تاريخ") || normalizedLine.contains("من تاريخ")) return@forEach
+
+            val baseDescription = numberRegex.replace(lineBeforeDate, " ")
+                .replace("|", " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            // Preserve document/reference numbers for reliable duplicate detection.
+            val referenceNumbers = numbers.drop(2).joinToString("/") { value ->
+                if (value % 1.0 == 0.0) value.toLong().toString() else value.toString()
+            }
+            val desc = if (referenceNumbers.isBlank()) baseDescription
+                else "$baseDescription [مرجع: $referenceNumbers]"
+            val normalizedDesc = normalizeArabicDescription(desc)
+            val isReturn = normalizedLine.contains("مردود")
             val docType = when {
-                line.contains("فاتورة مردود", ignoreCase = true) || line.contains("مردود", ignoreCase = true) ->
-                    "فاتورة مردود المبيعات أجل"
-                line.contains("فاتورة", ignoreCase = true) ->
-                    "فاتورة المبيعات أجل"
-                line.contains("سند قبض", ignoreCase = true) ->
-                    "سند قبض نقدي"
-                line.contains("قيد يومية", ignoreCase = true) ->
-                    "قيد يومية إدارة عامة"
+                isReturn -> "فاتورة مردود المبيعات أجل"
+                normalizedAfterDate.contains("فاتوره") || normalizedDesc.contains("عليكم فاتوره") -> "فاتورة المبيعات أجل"
+                normalizedAfterDate.contains("سند قبض") -> "سند قبض نقدي"
+                normalizedAfterDate.contains("قيد يوميه") -> "قيد يومية إدارة عامة"
                 else -> "حركة"
             }
 
-            val desc = lineAfterDate
-                .replace(numberRegex, " ")
-                .replace("|", " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
+            val isCreditDoc = isReturn ||
+                normalizedLine.contains("سند قبض") ||
+                normalizedDesc.contains("بسند تحصيل نقدي") ||
+                normalizedDesc.contains("بسند قبض نقدي") ||
+                normalizedDesc.contains("لكم دفعه") ||
+                normalizedDesc.contains("لكم سداد") ||
+                normalizedDesc.contains("لكم مقابل") ||
+                normalizedDesc.contains("لكم مردود")
 
-            val isCreditDoc = docType.contains("سند", ignoreCase = true) ||
-                docType.contains("مردود", ignoreCase = true) ||
-                desc.contains("لكم دفعه", ignoreCase = true) ||
-                desc.contains("لكم دفعة", ignoreCase = true) ||
-                desc.contains("لكم سداد", ignoreCase = true) ||
-                desc.contains("لكم مقابل", ignoreCase = true)
+            val isDebitDoc = !isReturn && (
+                normalizedAfterDate.contains("فاتوره") ||
+                    normalizedDesc.contains("عليكم فاتوره")
+                )
 
-            val isDebitDoc = (docType.contains("فاتورة", ignoreCase = true) && !docType.contains("مردود", ignoreCase = true)) ||
-                desc.contains("عليكم فاتورة", ignoreCase = true)
-
-            val balance = numbers.last()
-            val amount = if (numbers.size >= 2) abs(numbers[numbers.size - 2]) else abs(numbers.first())
-
+            // Prefer the running-balance movement when it agrees with the row amount.
+            // This also correctly classifies journal entries whose descriptions are generic.
+            val priorBalance = previousBalance
+            val delta = priorBalance?.let { balance - it }
+            val deltaMatchesAmount = delta != null &&
+                kotlin.math.abs(kotlin.math.abs(delta) - amount) <= maxOf(0.02, amount * 0.00001)
             val debit = when {
+                deltaMatchesAmount -> if (delta!! > 0.0) amount else 0.0
                 isDebitDoc -> amount
-                !isCreditDoc && numbers.size >= 3 -> abs(numbers.first())
+                normalizedDesc.contains("عليكم") && !isCreditDoc -> amount
                 else -> 0.0
             }
-
             val credit = when {
+                deltaMatchesAmount -> if (delta!! < 0.0) amount else 0.0
                 isCreditDoc -> amount
                 else -> 0.0
             }
+            previousBalance = balance
+            // Ignore report headers, footers, and ambiguous rows rather than
+            // fabricating a transaction amount from the running balance.
+            if (debit == 0.0 && credit == 0.0) return@forEach
 
             entries.add(
                 StatementEntry(
                     date = dateStr,
                     docType = docType,
-                    description = desc,
+                    description = desc.ifBlank { lineAfterDate.trim() },
                     debit = debit,
                     credit = credit,
                     balance = balance
@@ -480,27 +518,54 @@ class StatementEngine {
     }
 
     private fun extractOpeningBalance(sectionText: String): Double {
-        val normalized = normalizeArabicDigits(sectionText)
-        val regex = Regex("""الرصيد\s*(?:الإفتتاحي|الافتتاحي)[^\d\-]*(-?\d[\d,]*\.?\d*)""")
-        val match = regex.find(normalized)
-        return parseAmount(match?.groupValues?.getOrNull(1))
+        val normalized = normalizeArabicDescription(normalizeArabicDigits(sectionText))
+        val numberRegex = Regex("""-?\d[\d,]*\.\d{1,2}|-?\d[\d,]*""")
+        val label = Regex("""الرصيد\s*(?:الإفتتاحي|الافتتاحي)""")
+        val line = normalized.lineSequence().firstOrNull { label.containsMatchIn(it) } ?: return 0.0
+        val labelStart = label.find(line)?.range?.first ?: return 0.0
+        val beforeLabel = line.substring(0, labelStart)
+        val amountBefore = numberRegex.findAll(beforeLabel).lastOrNull()?.value
+        if (amountBefore != null) return parseAmount(amountBefore)
+        val afterLabel = line.substring(label.find(line)!!.range.last + 1)
+        return parseAmount(numberRegex.find(afterLabel)?.value)
     }
 
     private fun extractClosingBalance(sectionText: String): Double? {
-        val normalized = normalizeArabicDigits(sectionText)
-        val totalRegex = Regex("""إجمالي\s*الرصيد\s*عليكم[^\d\-]*(-?\d[\d,]*\.?\d*)""")
-        totalRegex.find(normalized)?.groupValues?.getOrNull(1)?.let {
-            return parseAmount(it)
-        }
-        val currentRegex = Regex("""الرصيد\s*الحالي[^\d\-]*(-?\d[\d,]*\.?\d*)""")
-        currentRegex.find(normalized)?.groupValues?.getOrNull(1)?.let {
-            return parseAmount(it)
+        val normalized = normalizeArabicDescription(normalizeArabicDigits(sectionText))
+        val numberRegex = Regex("""-?\d[\d,]*\.\d{1,2}|-?\d[\d,]*""")
+        val labels = listOf(
+            Regex("""اجمالي\s*الرصيد\s*عليكم"""),
+            Regex("""الرصيد\s*الحالي""")
+        )
+        for (label in labels) {
+            val line = normalized.lineSequence().lastOrNull { label.containsMatchIn(it) } ?: continue
+            val match = label.find(line) ?: continue
+            val before = numberRegex.findAll(line.substring(0, match.range.first)).lastOrNull()?.value
+            if (before != null) return parseAmount(before)
+            val after = numberRegex.find(line.substring(match.range.last + 1))?.value
+            if (after != null) return parseAmount(after)
         }
         return null
     }
 
+    private fun normalizeArabicDescription(value: String): String {
+        return value
+            .replace('أ', 'ا')
+            .replace('إ', 'ا')
+            .replace('آ', 'ا')
+            .replace('ة', 'ه')
+            .replace('ی', 'ي')
+            .replace('ک', 'ك')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
     private fun cleanCustomerName(raw: String): String {
         return normalizeArabicDigits(raw)
+            .replace('ی', 'ي')
+            .replace('ک', 'ك')
+            .replace(Regex("""^\s*\d{3,8}\s*"""), "")
+            .replace(Regex("""رقم\s*العميل.*$"""), "")
             .replace(Regex("""رقم\s*الحساب.*$"""), "")
             .replace(Regex("""العملة.*$"""), "")
             .replace(Regex("""من\s*تاريخ.*$"""), "")
@@ -519,8 +584,12 @@ class StatementEngine {
     }
 
     private fun normalizeArabicDigits(input: String): String {
-        val sb = StringBuilder(input.length)
-        for (ch in input) {
+        // Normalize Arabic Presentation Forms and remove bidirectional control marks
+        // emitted by many accounting-system PDFs before applying numeric normalization.
+        val normalizedInput = Normalizer.normalize(input, Normalizer.Form.NFKC)
+            .replace(Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]"), "")
+        val sb = StringBuilder(normalizedInput.length)
+        for (ch in normalizedInput) {
             when (ch) {
                 '٠', '۰' -> sb.append('0')
                 '١', '۱' -> sb.append('1')
