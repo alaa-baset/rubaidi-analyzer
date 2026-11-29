@@ -5,12 +5,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.apache.poi.ss.usermodel.WorkbookFactory
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.nio.charset.StandardCharsets
 import java.text.DecimalFormat
 import kotlin.math.abs
 
@@ -52,64 +54,82 @@ data class CustomerSummary(
 
 class StatementEngine {
 
-    fun parseDetailedCustomersFromPdf(inputStream: InputStream): List<CustomerDetailedRecord> {
-        val rawBytes = inputStream.use { it.readBytes() }
-        val text = extractReadableTextFromPdfBytes(rawBytes)
+    fun parseDetailedCustomersFromPdf(
+        context: Context,
+        inputStream: InputStream
+    ): List<CustomerDetailedRecord> {
+        PDFBoxResourceLoader.init(context.applicationContext)
+
+        val extractedText = inputStream.use { stream ->
+            PDDocument.load(stream).use { doc ->
+                val stripper = PDFTextStripper().apply {
+                    sortByPosition = true
+                    startPage = 1
+                    endPage = doc.numberOfPages
+                }
+                stripper.getText(doc)
+            }
+        }
+
+        val normalizedText = normalizeArabicDigits(extractedText)
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
 
         val customerHeaderRegex = Regex(
-            """(?:رقم\s*العميل|رقم\s*الحساب)\s*[:\-]?\s*(\d{3,6})\s*([^\r\n]+)"""
+            """(?:رقم\s*العميل|رقم\s*الحساب)\s*[:\-]?\s*(\d{3,6})\s*([^\n]+)"""
         )
 
         data class HeaderMatch(val range: IntRange, val code: String, val name: String)
 
         val headers = mutableListOf<HeaderMatch>()
-        customerHeaderRegex.findAll(text).forEach { match ->
-            val code = normalizeArabicDigits(match.groupValues[1].trim())
+        customerHeaderRegex.findAll(normalizedText).forEach { match ->
+            val code = match.groupValues[1].trim()
             val rawName = cleanCustomerName(match.groupValues[2])
             if (rawName.isNotBlank() && !isTableNoise(rawName)) {
                 val prev = headers.lastOrNull()
-                val sameCustomerNearby = prev != null &&
+                val duplicateNearby = prev != null &&
                     prev.code == code &&
-                    (match.range.first - prev.range.last) < 600
-                if (!sameCustomerNearby) {
+                    (match.range.first - prev.range.last) < 800
+                if (!duplicateNearby) {
                     headers.add(HeaderMatch(match.range, code, rawName))
                 }
             }
         }
 
         if (headers.isEmpty()) {
-            val fallbackEntries = parseGenericLinesToEntries(text)
-            val fallbackSummary = summarizeCustomer("عميل", fallbackEntries)
+            val fallbackEntries = parseLinesToEntries(normalizedText)
+            val summary = summarizeCustomer("تعذر العثور على ترويسة عميل واضحة", fallbackEntries)
             return listOf(
                 CustomerDetailedRecord(
                     customerCode = "",
-                    customerName = "عميل",
+                    customerName = summary.customerName,
                     openingBalance = 0.0,
-                    closingBalance = fallbackSummary.finalBalance,
-                    lastInvoiceAmount = fallbackSummary.lastInvoiceAmount,
-                    lastInvoiceDate = fallbackSummary.lastInvoiceDate,
-                    lastPaymentAmount = fallbackSummary.lastPaymentAmount,
-                    lastPaymentDate = fallbackSummary.lastPaymentDate,
+                    closingBalance = summary.finalBalance,
+                    lastInvoiceAmount = summary.lastInvoiceAmount,
+                    lastInvoiceDate = summary.lastInvoiceDate,
+                    lastPaymentAmount = summary.lastPaymentAmount,
+                    lastPaymentDate = summary.lastPaymentDate,
                     entries = fallbackEntries
                 )
             )
         }
 
-        val groupedByCustomer = linkedMapOf<String, MutableList<String>>()
-        headers.forEachIndexed { idx, header ->
+        val grouped = linkedMapOf<String, MutableList<String>>()
+        headers.forEachIndexed { index, header ->
             val startIdx = header.range.last + 1
-            val endIdx = if (idx + 1 < headers.size) headers[idx + 1].range.first else text.length
-            val section = if (startIdx < endIdx) text.substring(startIdx, endIdx) else ""
+            val endIdx = if (index + 1 < headers.size) headers[index + 1].range.first else normalizedText.length
+            val section = if (startIdx < endIdx) normalizedText.substring(startIdx, endIdx) else ""
             val key = "${header.code}|${header.name}"
-            groupedByCustomer.getOrPut(key) { mutableListOf() }.add(section)
+            grouped.getOrPut(key) { mutableListOf() }.add(section)
         }
 
-        return groupedByCustomer.map { (key, sections) ->
+        return grouped.map { (key, sections) ->
             val parts = key.split("|", limit = 2)
-            val code = parts[0]
-            val name = parts.getOrElse(1) { "عميل" }
-            val mergedSection = sections.joinToString("\n")
-            buildCustomerRecord(code, name, mergedSection)
+            buildCustomerRecord(
+                customerCode = parts[0],
+                customerName = parts.getOrElse(1) { "عميل" },
+                sectionText = sections.joinToString("\n")
+            )
         }
     }
 
@@ -118,20 +138,19 @@ class StatementEngine {
         customerName: String,
         sectionText: String
     ): CustomerDetailedRecord {
-        val entries = parseGenericLinesToEntries(sectionText)
-
+        val entries = parseLinesToEntries(sectionText)
         val openingBalance = extractOpeningBalance(sectionText)
         val closingBalance = extractClosingBalance(sectionText)
             ?: entries.lastOrNull()?.balance
             ?: openingBalance
 
-        val lastInvoiceEntry = entries.lastOrNull { entry ->
+        val lastInvoice = entries.lastOrNull { entry ->
             entry.debit > 0.0 ||
                 entry.docType.contains("فاتورة", ignoreCase = true) ||
                 entry.description.contains("فاتورة", ignoreCase = true)
         }
 
-        val lastPaymentEntry = entries.lastOrNull { entry ->
+        val lastPayment = entries.lastOrNull { entry ->
             entry.credit > 0.0 ||
                 entry.docType.contains("سند", ignoreCase = true) ||
                 entry.description.contains("سند", ignoreCase = true) ||
@@ -140,12 +159,12 @@ class StatementEngine {
                 entry.description.contains("سداد", ignoreCase = true)
         }
 
-        val lastInvoiceAmount = lastInvoiceEntry?.debit?.takeIf { it > 0.0 }
-            ?: lastInvoiceEntry?.balance
+        val lastInvoiceAmount = lastInvoice?.debit?.takeIf { it > 0.0 }
+            ?: lastInvoice?.balance
             ?: 0.0
 
-        val lastPaymentAmount = lastPaymentEntry?.credit?.takeIf { it > 0.0 }
-            ?: lastPaymentEntry?.balance
+        val lastPaymentAmount = lastPayment?.credit?.takeIf { it > 0.0 }
+            ?: lastPayment?.balance
             ?: 0.0
 
         return CustomerDetailedRecord(
@@ -154,9 +173,9 @@ class StatementEngine {
             openingBalance = openingBalance,
             closingBalance = closingBalance,
             lastInvoiceAmount = lastInvoiceAmount,
-            lastInvoiceDate = lastInvoiceEntry?.date.orEmpty(),
+            lastInvoiceDate = lastInvoice?.date.orEmpty(),
             lastPaymentAmount = lastPaymentAmount,
-            lastPaymentDate = lastPaymentEntry?.date.orEmpty(),
+            lastPaymentDate = lastPayment?.date.orEmpty(),
             entries = entries
         )
     }
@@ -184,20 +203,20 @@ class StatementEngine {
 
         val titlePaint = Paint().apply {
             color = Color.parseColor("#1E3A5F")
-            textSize = 16f
+            textSize = 15f
             isFakeBoldText = true
             textAlign = Paint.Align.RIGHT
         }
 
         val subHeaderPaint = Paint().apply {
             color = Color.parseColor("#334155")
-            textSize = 11f
+            textSize = 10.5f
             textAlign = Paint.Align.RIGHT
         }
 
         val boldPaint = Paint().apply {
             color = Color.parseColor("#0F172A")
-            textSize = 11f
+            textSize = 10.5f
             isFakeBoldText = true
             textAlign = Paint.Align.RIGHT
         }
@@ -219,27 +238,26 @@ class StatementEngine {
             y += 20f
             canvas.drawText("العميل: ${record.displayTitle}", pageWidth - margin, y, boldPaint)
             y += 16f
-            val invInfo = if (record.lastInvoiceDate.isNotBlank()) {
+            val invText = if (record.lastInvoiceDate.isNotBlank()) {
                 "${fmt.format(record.lastInvoiceAmount)}$ (${record.lastInvoiceDate})"
             } else {
                 "${fmt.format(record.lastInvoiceAmount)}$"
             }
-            val payInfo = if (record.lastPaymentDate.isNotBlank()) {
+            val payText = if (record.lastPaymentDate.isNotBlank()) {
                 "${fmt.format(record.lastPaymentAmount)}$ (${record.lastPaymentDate})"
             } else {
                 "${fmt.format(record.lastPaymentAmount)}$"
             }
             canvas.drawText(
-                "الرصيد الحالي: ${fmt.format(record.closingBalance)}$   |   آخر فاتورة: $invInfo   |   آخر سند: $payInfo",
+                "الرصيد: ${fmt.format(record.closingBalance)}$ | آخر فاتورة: $invText | آخر سند: $payText",
                 pageWidth - margin,
                 y,
                 subHeaderPaint
             )
-            y += 14f
+            y += 12f
             canvas.drawLine(margin, y, pageWidth - margin, y, linePaint)
             y += 18f
 
-            // ترويسة الجدول
             canvas.drawText("التاريخ", pageWidth - margin, y, boldPaint)
             canvas.drawText("البيان / المستند", pageWidth - margin - 75f, y, boldPaint)
             canvas.drawText("مدين", pageWidth - margin - 310f, y, boldPaint)
@@ -254,7 +272,7 @@ class StatementEngine {
 
         if (record.entries.isEmpty()) {
             canvas.drawText(
-                "الرصيد الافتتاحي: ${fmt.format(record.openingBalance)}$  —  الرصيد الحالي: ${fmt.format(record.closingBalance)}$",
+                "الرصيد الافتتاحي: ${fmt.format(record.openingBalance)}$ — الرصيد الحالي: ${fmt.format(record.closingBalance)}$",
                 pageWidth - margin,
                 currentY + 10f,
                 subHeaderPaint
@@ -385,40 +403,7 @@ class StatementEngine {
         return outFile
     }
 
-    private fun extractReadableTextFromPdfBytes(rawBytes: ByteArray): String {
-        val latinText = String(rawBytes, StandardCharsets.ISO_8859_1)
-        val utf8Text = String(rawBytes, StandardCharsets.UTF_8)
-
-        val chunks = mutableListOf<String>()
-        val parenRegex = Regex("""\(([^()\r\n]{1,300})\)""")
-        parenRegex.findAll(latinText).forEach { match ->
-            val rawChunk = match.groupValues[1]
-            val decoded = try {
-                String(rawChunk.toByteArray(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8)
-            } catch (_: Exception) {
-                rawChunk
-            }
-            val candidate = if (decoded.any { it in '\u0600'..'\u06FF' }) decoded else rawChunk
-            val cleaned = normalizeArabicDigits(candidate)
-                .replace(Regex("""[^\p{Print}\u0600-\u06FF\s$/.,:|\-–]"""), " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-            if (cleaned.isNotEmpty()) {
-                chunks.add(cleaned)
-            }
-        }
-
-        val combined = if (chunks.size > 10) {
-            chunks.joinToString("\n")
-        } else {
-            normalizeArabicDigits(utf8Text)
-                .replace(Regex("""[^\p{Print}\u0600-\u06FF\s$/.,:|\-–\n]"""), " ")
-        }
-
-        return combined
-    }
-
-    private fun parseGenericLinesToEntries(text: String): List<StatementEntry> {
+    private fun parseLinesToEntries(text: String): List<StatementEntry> {
         val entries = mutableListOf<StatementEntry>()
         val dateRegex = Regex("""\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b""")
         val numberRegex = Regex("""-?\d[\d,]*\.\d{1,2}|-?\d[\d,]*""")
@@ -462,7 +447,7 @@ class StatementEngine {
                 desc.contains("لكم سداد", ignoreCase = true) ||
                 desc.contains("لكم مقابل", ignoreCase = true)
 
-            val isDebitDoc = docType.contains("فاتورة", ignoreCase = true) && !docType.contains("مردود", ignoreCase = true) ||
+            val isDebitDoc = (docType.contains("فاتورة", ignoreCase = true) && !docType.contains("مردود", ignoreCase = true)) ||
                 desc.contains("عليكم فاتورة", ignoreCase = true)
 
             val balance = numbers.last()
@@ -496,7 +481,7 @@ class StatementEngine {
 
     private fun extractOpeningBalance(sectionText: String): Double {
         val normalized = normalizeArabicDigits(sectionText)
-        val regex = Regex("""الرصيد\s*الإفتتاحي[^\d\-]*(-?\d[\d,]*\.?\d*)""")
+        val regex = Regex("""الرصيد\s*(?:الإفتتاحي|الافتتاحي)[^\d\-]*(-?\d[\d,]*\.?\d*)""")
         val match = regex.find(normalized)
         return parseAmount(match?.groupValues?.getOrNull(1))
     }
