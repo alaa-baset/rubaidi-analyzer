@@ -1,14 +1,12 @@
 package com.example.customerstatements
 
 import android.content.Context
-import com.tomroush.pdfbox.android.PDFBoxResourceLoader
-import com.tomroush.pdfbox.pdmodel.PDDocument
-import com.tomroush.pdfbox.text.PDFTextStripper
 import org.apache.poi.ss.usermodel.WorkbookFactory
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.charset.StandardCharsets
 import java.text.DecimalFormat
 import kotlin.math.abs
 
@@ -65,61 +63,78 @@ class StatementEngine {
     }
 
     fun parsePdfStatement(context: Context, inputStream: InputStream): List<StatementEntry> {
-        PDFBoxResourceLoader.init(context.applicationContext)
+        val rawBytes = inputStream.use { it.readBytes() }
+        val rawText = String(rawBytes, StandardCharsets.ISO_8859_1)
+        val extractedChunks = mutableListOf<String>()
+
+        val parenthesizedRegex = Regex("""\(([^()\r\n]{2,})\)""")
+        parenthesizedRegex.findAll(rawText).forEach { match ->
+            val cleaned = match.groupValues[1]
+                .replace(Regex("""[^\p{Print}\p{L}\p{N}\s$/.,:-]"""), " ")
+                .trim()
+            if (cleaned.isNotEmpty()) {
+                extractedChunks.add(cleaned)
+            }
+        }
+
+        val combinedText = if (extractedChunks.isNotEmpty()) {
+            extractedChunks.joinToString("\n")
+        } else {
+            String(rawBytes, StandardCharsets.UTF_8)
+                .replace(Regex("""[^\p{Print}\p{L}\p{N}\s$/.,:-\n]"""), " ")
+        }
+
         val entries = mutableListOf<StatementEntry>()
-        PDDocument.load(inputStream).use { doc ->
-            val stripper = PDFTextStripper()
-            val text = stripper.getText(doc)
-            val numberRegex = Regex("""-?\d[\d,]*\.?\d*""")
-            val dateRegex = Regex("""\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b""")
+        val numberRegex = Regex("""-?\d[\d,]*\.?\d*""")
+        val dateRegex = Regex("""\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b""")
 
-            text.lines().forEach { rawLine ->
-                val line = rawLine.trim()
-                if (line.isEmpty()) return@forEach
+        combinedText.lines().forEach { rawLine: String ->
+            val line = rawLine.trim()
+            if (line.isEmpty()) return@forEach
 
-                val numbers = numberRegex.findAll(line)
-                    .mapNotNull { parseAmount(it.value) }
-                    .toList()
+            val numbers: List<Double> = numberRegex.findAll(line)
+                .map { matchResult -> parseAmount(matchResult.value) }
+                .filter { amount -> amount != 0.0 || line.contains("0") }
+                .toList()
 
-                if (numbers.size >= 2) {
-                    val dateMatch = dateRegex.find(line)
-                    val date = normalizeShortDate(dateMatch?.value.orEmpty())
-                    val description = line
-                        .replace(dateMatch?.value.orEmpty(), "")
-                        .replace(numberRegex, "")
-                        .replace(Regex("""\s+"""), " ")
-                        .trim()
+            if (numbers.size >= 2) {
+                val dateMatch = dateRegex.find(line)
+                val date = normalizeShortDate(dateMatch?.value.orEmpty())
+                val description = line
+                    .replace(dateMatch?.value.orEmpty(), "")
+                    .replace(numberRegex, "")
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
 
-                    val isPaymentLine = description.contains("دفعة", ignoreCase = true) ||
-                        description.contains("سداد", ignoreCase = true) ||
-                        description.contains("تحصيل", ignoreCase = true) ||
-                        description.contains("payment", ignoreCase = true) ||
-                        description.contains("credit", ignoreCase = true)
+                val isPaymentLine = description.contains("دفعة", ignoreCase = true) ||
+                    description.contains("سداد", ignoreCase = true) ||
+                    description.contains("تحصيل", ignoreCase = true) ||
+                    description.contains("payment", ignoreCase = true) ||
+                    description.contains("credit", ignoreCase = true)
 
-                    val isInvoiceLine = description.contains("فاتورة", ignoreCase = true) ||
-                        description.contains("مبيعات", ignoreCase = true) ||
-                        description.contains("invoice", ignoreCase = true) ||
-                        description.contains("debit", ignoreCase = true)
+                val isInvoiceLine = description.contains("فاتورة", ignoreCase = true) ||
+                    description.contains("مبيعات", ignoreCase = true) ||
+                    description.contains("invoice", ignoreCase = true) ||
+                    description.contains("debit", ignoreCase = true)
 
-                    val primaryAmount = abs(numbers[numbers.size - 2])
-                    val balance = numbers.last()
+                val primaryAmount = abs(numbers[numbers.size - 2])
+                val balance = numbers.last()
 
-                    val debit = when {
-                        numbers.size >= 3 && !isPaymentLine -> abs(numbers[numbers.size - 3])
-                        isInvoiceLine && !isPaymentLine -> primaryAmount
-                        else -> 0.0
-                    }
+                val debit = when {
+                    numbers.size >= 3 && !isPaymentLine -> abs(numbers[numbers.size - 3])
+                    isInvoiceLine && !isPaymentLine -> primaryAmount
+                    else -> 0.0
+                }
 
-                    val credit = when {
-                        numbers.size >= 3 && isPaymentLine -> primaryAmount
-                        isPaymentLine -> primaryAmount
-                        numbers.size == 2 && !isInvoiceLine -> primaryAmount
-                        else -> 0.0
-                    }
+                val credit = when {
+                    numbers.size >= 3 && isPaymentLine -> primaryAmount
+                    isPaymentLine -> primaryAmount
+                    numbers.size == 2 && !isInvoiceLine -> primaryAmount
+                    else -> 0.0
+                }
 
-                    if (description.isNotEmpty() || debit != 0.0 || credit != 0.0) {
-                        entries.add(StatementEntry(date, description, debit, credit, balance))
-                    }
+                if (description.isNotEmpty() || debit != 0.0 || credit != 0.0) {
+                    entries.add(StatementEntry(date, description, debit, credit, balance))
                 }
             }
         }
