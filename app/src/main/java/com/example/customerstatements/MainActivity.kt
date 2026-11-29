@@ -24,7 +24,7 @@ class MainActivity : AppCompatActivity() {
 
     private val engine = StatementEngine()
     private var loadedEntries: List<StatementEntry> = emptyList()
-    private var summariesList: MutableList<CustomerSummary> = mutableListOf()
+    private val summariesList: MutableList<CustomerSummary> = mutableListOf()
     private var lastExportedFile: File? = null
 
     private lateinit var etCustomerName: EditText
@@ -63,7 +63,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(bgColor)
         }
 
-        // شريط عنوان الدخول المباشر إلى العملاء والأرصدة
         val headerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(36, 32, 36, 32)
@@ -77,7 +76,7 @@ class MainActivity : AppCompatActivity() {
             text = "العملاء والأرصدة"
             setTextColor(Color.WHITE)
             textSize = 22f
-            setTypeface(typeface, Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             gravity = Gravity.START
         }
 
@@ -94,7 +93,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(headerCard)
         addSpace(root, 24)
 
-        // بطاقتا إجمالي الدائن وإجمالي المدين
         val topMetricsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             weightSum = 2f
@@ -117,13 +115,11 @@ class MainActivity : AppCompatActivity() {
         root.addView(topMetricsRow)
         addSpace(root, 18)
 
-        // بطاقة الرصيد الحالي
         val balanceCard = createMetricCard(cardBg, "الرصيد الحالي", "0$", navyColor)
         tvCurrentBalance = balanceCard.second
         root.addView(balanceCard.first)
         addSpace(root, 24)
 
-        // بطاقة قائمة العملاء بالتنسيق المطلوب
         val customersSectionCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(30, 26, 30, 26)
@@ -138,7 +134,7 @@ class MainActivity : AppCompatActivity() {
             text = "قائمة العملاء (الرصيد | آخر دفعة | تاريخها | آخر فاتورة | تاريخها)"
             setTextColor(textDark)
             textSize = 14f
-            setTypeface(typeface, Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, 0, 14)
         }
 
@@ -154,7 +150,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(customersSectionCard)
         addSpace(root, 20)
 
-        // حقل اسم العميل (اختياري)
         etCustomerName = EditText(this).apply {
             hint = "اسم العميل (اختياري)"
             setTextColor(textDark)
@@ -170,7 +165,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(etCustomerName)
         addSpace(root, 20)
 
-        // زر اختيار ملف كشف الحساب (PDF اختياري / Excel)
         val btnPickFile = createActionButton("اختيار ملف كشف الحساب (PDF اختياري / Excel)", navyColor).apply {
             setOnClickListener {
                 pickFileLauncher.launch("*/*")
@@ -179,7 +173,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnPickFile)
         addSpace(root, 14)
 
-        // زر تصدير الملخص إلى Excel
         val btnExportExcel = createActionButton("تصدير الملخص إلى Excel", tealColor).apply {
             setOnClickListener {
                 exportSummary()
@@ -188,7 +181,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnExportExcel)
         addSpace(root, 14)
 
-        // زر مشاركة ملف التصدير
         val btnShareFile = createActionButton("مشاركة ملف التصدير", Color.parseColor("#235863")).apply {
             setOnClickListener {
                 shareExportedFile()
@@ -197,7 +189,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnShareFile)
         addSpace(root, 22)
 
-        // منطقة الحالة
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(28, 22, 28, 22)
@@ -247,7 +238,7 @@ class MainActivity : AppCompatActivity() {
             text = initialValue
             setTextColor(valueColor)
             textSize = 20f
-            setTypeface(typeface, Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             setPadding(0, 8, 0, 0)
         }
 
@@ -261,7 +252,7 @@ class MainActivity : AppCompatActivity() {
             text = textLabel
             setTextColor(Color.WHITE)
             textSize = 15f
-            setTypeface(typeface, Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             setPadding(28, 26, 28, 26)
             background = GradientDrawable().apply {
                 setColor(bgColor)
